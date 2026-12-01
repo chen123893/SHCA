@@ -17,7 +17,7 @@ import java.util.concurrent.TimeUnit
 
 /** Durable background processing; never depends on a Flutter screen being open. */
 class WatchActionWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
-    // Save a queued watch response on the phone and acknowledge the result.
+    // Save a queued watch action and apply any matching phone alarm update.
     override fun doWork(): Result {
         val payload = JSONObject(inputData.getString("payload") ?: return Result.failure())
         val id = payload.optString("eventId")
@@ -84,6 +84,14 @@ class WatchActionWorker(context: Context, params: WorkerParameters) : Worker(con
                     tx.set(recordRef, values, com.google.firebase.firestore.SetOptions.merge())
                     null
                 }, 25, TimeUnit.SECONDS)
+                val saved = Tasks.await(recordRef.get(Source.CACHE), 5, TimeUnit.SECONDS)
+                MedicationAlarmScheduler.updateRecord(applicationContext, JSONObject(mapOf(
+                    "elderlyId" to user.uid, "medicationId" to medicationId,
+                    "occurrenceId" to occurrenceId, "scheduledAt" to scheduledAt,
+                    "status" to saved.getString("status"),
+                    "actionAt" to (saved.getTimestamp("actionAt")?.toDate()?.time ?: 0L),
+                    "remindAt" to (saved.getTimestamp("snoozedUntil")?.toDate()?.time ?: 0L)
+                )))
                 ack("completed", "Medicine response saved on the phone.")
                 return Result.success()
             }

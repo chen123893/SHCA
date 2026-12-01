@@ -320,6 +320,7 @@ class MainActivity : FlutterActivity() {
                         result.error("invalid-alarm", "Alarm key is missing.", null)
                     } else {
                         try {
+                            MedicationRingingService.transferToFlutter()
                             MedicationAlarmFeedback.start(this, key)
                             result.success(null)
                         } catch (error: Exception) {
@@ -331,6 +332,18 @@ class MainActivity : FlutterActivity() {
                 "stopMedicationAlarmFeedback" -> {
                     MedicationAlarmFeedback.stop(call.argument<String>("alarmKey"))
                     result.success(null)
+                }
+                "cancelMedicationAlarmsForOwner" -> {
+                    call.argument<String>("elderlyId")?.let { MedicationAlarmScheduler.cancelOwner(this, it) }
+                    result.success(null)
+                }
+                "updateMedicationRecord" -> {
+                    val response = call.arguments as? Map<*, *>
+                    if (response == null) result.error("invalid-response", "Dose response is missing.", null)
+                    else {
+                        MedicationAlarmScheduler.updateRecord(this, org.json.JSONObject(response))
+                        result.success(null)
+                    }
                 }
                 "scheduleMedicationAlarm" -> {
                     val id = (call.argument<Number>("id"))?.toInt()
@@ -369,13 +382,12 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    // Read the medicine alarm payload and remove the fired alarm from the registry.
+    // Accept the medicine alarm payload only while its native alarm is still active.
     private fun captureMedicationAlarm(intent: Intent?) {
         if (intent?.action != MedicationAlarmScheduler.ACTION_MEDICATION_ALARM) return
         val payload = intent.getStringExtra(MedicationAlarmScheduler.EXTRA_PAYLOAD)
         val id = intent.getIntExtra(MedicationAlarmScheduler.EXTRA_ALARM_ID, -1)
-        if (id >= 0) MedicationAlarmScheduler.consume(this, id)
-        if (payload.isNullOrEmpty()) return
+        if (payload.isNullOrEmpty() || !MedicationAlarmScheduler.isActive(this, id, payload)) return
         val sink = alarmEventSink
         if (sink == null) {
             pendingMedicationAlarmPayload = payload

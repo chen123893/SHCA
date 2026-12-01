@@ -624,15 +624,6 @@ class _MedicationReminderScreenState extends State<MedicationReminderScreen>
         Duration(minutes: minutes),
         scheduledAt: scheduledAt,
       );
-      final elderlyId = FirebaseAuth.instance.currentUser?.uid;
-      if (_ownsController && elderlyId != null) {
-        await PushNotificationService.instance.snoozeMedicationReminder(
-          elderlyId: elderlyId,
-          medication: medication,
-          scheduledAt: scheduledAt,
-          duration: Duration(minutes: minutes),
-        );
-      }
     }
   }
 
@@ -910,6 +901,8 @@ class _MedicationAlertScreenState extends State<MedicationAlertScreen> {
   late final MedicationController _controller;
   late final bool _ownsController;
   bool _busy = false;
+  bool _ringing = false;
+  bool _dismissScheduled = false;
   late final String _alarmKey =
       '${widget.elderlyId}:${widget.medicationId}:${identityHashCode(this)}';
 
@@ -922,8 +915,7 @@ class _MedicationAlertScreenState extends State<MedicationAlertScreen> {
   DateTime _displayTimeFor(MedicationSchedule medication) =>
       widget.reminderAt ?? _occurrenceFor(medication);
 
-  // Load the medicine details and start the alarm after the first frame if the alert has a
-  // medicine or is still loading.
+  // Load the dose details and listen for a completed response before ringing.
   @override
   void initState() {
     super.initState();
@@ -932,21 +924,52 @@ class _MedicationAlertScreenState extends State<MedicationAlertScreen> {
         widget.controller ??
         MedicationController(storageScope: widget.elderlyId);
     _controller.addListener(_refresh);
-    unawaited(_controller.load());
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && (!_controller.isLoaded || _medication != null)) {
-        unawaited(MedicationAlarmFeedback.start(_alarmKey));
-      }
-    });
+    unawaited(_controller.load().then((_) => _refresh()));
   }
 
-  // Refresh the alert and stop ringing if its medicine is no longer available.
+  // Close an already-completed alert or start its alarm feedback after loading.
   void _refresh() {
     if (!mounted) return;
-    if (_controller.isLoaded && _medication == null) {
+    final completedDose = _completedDose;
+    if (_controller.isLoaded &&
+        (_medication == null || completedDose != null)) {
+      _ringing = false;
       unawaited(MedicationAlarmFeedback.stop(_alarmKey));
+      if (!_busy && !_dismissScheduled) {
+        _dismissScheduled = true;
+        if (_ownsController && completedDose != null) {
+          unawaited(
+            PushNotificationService.instance
+                .applyMedicationRecord(widget.elderlyId, completedDose)
+                .catchError((Object error) {
+                  debugPrint('Completed dose alarm cleanup failed: $error');
+                }),
+          );
+        }
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted &&
+              ModalRoute.of(context)?.isCurrent == true &&
+              Navigator.canPop(context)) {
+            Navigator.pop(context);
+          }
+        });
+      }
+    } else if (_controller.isLoaded && !_busy && !_ringing) {
+      _ringing = true;
+      unawaited(MedicationAlarmFeedback.start(_alarmKey));
     }
     setState(() {});
+  }
+
+  // Check whether this dose has already been taken or skipped.
+  MedicationRecord? get _completedDose {
+    final medication = _medication;
+    if (!_controller.isLoaded || medication == null) return null;
+    final record = _controller.recordFor(
+      medication,
+      scheduledAt: _occurrenceFor(medication),
+    );
+    return record.isCompleted ? record : null;
   }
 
   // Save the skipped dose and request the optional caregiver email.
@@ -986,8 +1009,9 @@ class _MedicationAlertScreenState extends State<MedicationAlertScreen> {
     Future<void> Function() action,
     String message,
   ) async {
-    if (_busy) return;
+    if (_busy || _completedDose != null) return;
     setState(() => _busy = true);
+    _ringing = false;
     await MedicationAlarmFeedback.stop(_alarmKey);
     try {
       await action();
@@ -1001,9 +1025,19 @@ class _MedicationAlertScreenState extends State<MedicationAlertScreen> {
       } else {
         Navigator.pushReplacementNamed(context, '/home');
       }
-    } catch (_) {
-      if (mounted) unawaited(MedicationAlarmFeedback.start(_alarmKey));
-      rethrow;
+    } catch (error) {
+      if (!mounted) return;
+      _ringing = true;
+      unawaited(MedicationAlarmFeedback.start(_alarmKey));
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Your response could not be saved. Check your connection and try again.',
+          ),
+          backgroundColor: Colors.red,
+        ),
+      );
+      debugPrint('Medication response could not be saved: $error');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -1015,19 +1049,11 @@ class _MedicationAlertScreenState extends State<MedicationAlertScreen> {
       const duration = Duration(minutes: 10);
       final occurrence = _occurrenceFor(medication);
       await _controller.snooze(medication, duration, scheduledAt: occurrence);
-      if (_ownsController) {
-        await PushNotificationService.instance.snoozeMedicationReminder(
-          elderlyId: widget.elderlyId,
-          medication: medication,
-          scheduledAt: occurrence,
-          duration: duration,
-        );
-      }
     }, 'Reminder snoozed for 10 minutes.');
   }
 
-  // Stop the alarm, remove its listener and dispose of the controller if this page created
-  // it.
+  // remove the registered listeners, then release the controllers when this page is
+  // removed.
   @override
   void dispose() {
     unawaited(MedicationAlarmFeedback.stop(_alarmKey));
@@ -1040,6 +1066,7 @@ class _MedicationAlertScreenState extends State<MedicationAlertScreen> {
   @override
   Widget build(BuildContext context) {
     final medication = _medication;
+    final canRespond = !_busy && _controller.isLoaded && _completedDose == null;
     return Scaffold(
       backgroundColor: _pageBackground,
       body: SafeArea(
@@ -1146,12 +1173,18 @@ class _MedicationAlertScreenState extends State<MedicationAlertScreen> {
                             ),
                           ],
                           const SizedBox(height: 30),
+                          if (_busy) ...[
+                            const LinearProgressIndicator(color: _green),
+                            const SizedBox(height: 8),
+                            const Text('Saving your response…'),
+                            const SizedBox(height: 12),
+                          ],
                           _AlertActionButton(
                             key: const Key('alert-taken'),
                             label: 'Taken',
                             icon: Icons.check_circle_rounded,
                             color: _green,
-                            enabled: !_busy && _controller.isLoaded,
+                            enabled: canRespond,
                             onPressed: () => _complete(
                               medication,
                               () => _controller.markTaken(
@@ -1167,7 +1200,7 @@ class _MedicationAlertScreenState extends State<MedicationAlertScreen> {
                             label: 'Snooze 10 min',
                             icon: Icons.alarm_rounded,
                             color: const Color(0xFFFFA000),
-                            enabled: !_busy && _controller.isLoaded,
+                            enabled: canRespond,
                             onPressed: () => _snooze(medication),
                           ),
                           const SizedBox(height: 13),
@@ -1178,7 +1211,7 @@ class _MedicationAlertScreenState extends State<MedicationAlertScreen> {
                             color: Colors.white,
                             foreground: Colors.red,
                             borderColor: Colors.red,
-                            enabled: !_busy && _controller.isLoaded,
+                            enabled: canRespond,
                             onPressed: () => _complete(
                               medication,
                               () => _markMissed(medication),
@@ -1322,7 +1355,8 @@ class _MedicationHistoryScreenState extends State<MedicationHistoryScreen> {
     if (mounted) setState(() {});
   }
 
-  // Remove the listener and dispose of the controller if this page created it.
+  // remove the registered listeners, then release the controllers when this page is
+  // removed.
   @override
   void dispose() {
     widget.controller.removeListener(_refresh);

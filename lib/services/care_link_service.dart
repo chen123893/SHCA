@@ -96,8 +96,10 @@ class LinkedElderly {
   }
 }
 
+typedef ElderlyLinkCode = ({String code, bool emailLinkAvailable});
+
 abstract interface class CareLinkRepository {
-  Future<String> ensurePairingCode(String elderlyId);
+  Future<ElderlyLinkCode> ensurePairingCode(String elderlyId);
 
   Future<LinkedElderly> linkElderly({
     required String caregiverId,
@@ -141,7 +143,7 @@ class FirestoreCareLinkRepository implements CareLinkRepository {
 
   // Reuse the elderly account's code or create a new one if needed.
   @override
-  Future<String> ensurePairingCode(String elderlyId) async {
+  Future<ElderlyLinkCode> ensurePairingCode(String elderlyId) async {
     final elderlyReference = _users.doc(elderlyId);
     final existing = await elderlyReference.get();
     final existingData = existing.data();
@@ -151,26 +153,30 @@ class FirestoreCareLinkRepository implements CareLinkRepository {
       );
     }
 
+    final email = (existingData['email'] as String?)?.trim() ?? '';
     final currentCode = (existingData['pairingCode'] as String?)?.trim();
     if (currentCode != null && currentCode.isNotEmpty) {
-      await _saveLookupDocuments(
-        elderlyId: elderlyId,
-        pairingCode: currentCode,
-        email: (existingData['email'] as String?) ?? '',
-      );
-      return currentCode;
+      try {
+        return await _savePairingCode(
+          elderlyId: elderlyId,
+          code: currentCode,
+          email: email,
+          isNew: false,
+        );
+      } on FirebaseException catch (error) {
+        if (error.code != 'permission-denied') rethrow;
+      }
     }
 
     for (var attempt = 0; attempt < 12; attempt++) {
       final candidate = generatePairingCode();
       try {
-        await _saveLookupDocuments(
+        return await _savePairingCode(
           elderlyId: elderlyId,
-          pairingCode: candidate,
-          email: (existingData['email'] as String?) ?? '',
-          savePairingCodeToUser: true,
+          code: candidate,
+          email: email,
+          isNew: true,
         );
-        return candidate;
       } on FirebaseException catch (error) {
         // A generated lookup already owned by someone else is rejected by
         // the rules, so generate a different code.
@@ -181,6 +187,34 @@ class FirestoreCareLinkRepository implements CareLinkRepository {
     throw const CareLinkException(
       'A secure link code could not be created. Please try again.',
     );
+  }
+
+  Future<ElderlyLinkCode> _savePairingCode({
+    required String elderlyId,
+    required String code,
+    required String email,
+    required bool isNew,
+  }) async {
+    try {
+      await _saveLookupDocuments(
+        elderlyId: elderlyId,
+        pairingCode: code,
+        email: email,
+        savePairingCodeToUser: isNew,
+      );
+      return (code: code, emailLinkAvailable: email.isNotEmpty);
+    } on FirebaseException catch (error) {
+      if (error.code != 'permission-denied' || email.isEmpty) rethrow;
+      // A retained email lookup can belong to a previous account. Keep the
+      // existing owner and let this account finish setup using its own code.
+      await _saveLookupDocuments(
+        elderlyId: elderlyId,
+        pairingCode: code,
+        email: '',
+        savePairingCodeToUser: isNew,
+      );
+      return (code: code, emailLinkAvailable: false);
+    }
   }
 
   // Save the email and code lookups together with the pairing code.

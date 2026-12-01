@@ -1,5 +1,10 @@
+import 'dart:ui';
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
+import 'package:image/image.dart' as img;
 import 'package:shca/services/medication_image_service.dart';
+import 'package:shca/services/medication_label_photo.dart';
 import 'package:shca/services/medication_service.dart';
 
 void main() {
@@ -143,6 +148,124 @@ Controlled Medicine
     },
   );
 
+  test('split handwritten description and separate dose boxes are read', () {
+    final result = medicationSuggestionsFromText(
+      'Makan / Minum\nKALI SEHARI\nSebelum / Selepas Makan\n'
+      'AN7I -\nCH0LES7RO4 RM 4.00\nControlled Medicine',
+      quantityFromField: 1,
+      frequencyFromField: 1,
+      hasQuantityBox: true,
+      hasFrequencyBox: true,
+    );
+
+    expect(result.name, 'ANTI-CHOLESTROL');
+    expect(result.quantity, 1);
+    expect(result.dose, isNull);
+    expect(result.instruction, 'Once Daily');
+    expect(result.reviewNotes, contains(contains('exact medicine name')));
+    expect(result.reviewNotes, contains(contains('meal-timing')));
+
+    expect(
+      medicationSuggestionsFromText(
+        'ANTI- CHOleSTRO RM',
+        nameFromField: '(ANTI- CHoles7RO4',
+      ).name,
+      'ANTI-CHOLESTROL',
+    );
+  });
+
+  test('preprinted pill and ml choices are ignored as medicine details', () {
+    final result = medicationSuggestionsFromText(
+      'Georgetown Pharmacy\nBii/Pill\nml / ml\nTo Finish\n'
+      'Nama Ubat:\nIndikasi:\nCONTROLLED MEDICINE',
+    );
+
+    expect(result.name, isNull);
+    expect(result.visual, 'tablet');
+    expect(result.dose, isNull);
+    expect(result.category, isNull);
+    expect(result.instruction, isNull);
+  });
+
+  test('handwriting and checked choices lead on a pharmacy form', () {
+    const raw =
+        'Bii/Pill\nml / ml\nJam / Hourly\nKali Sehari\n'
+        'Sebelum Makan / Before Food\nSelepas Makan / After Food\n'
+        'To Finish\nNama Ubat: Wrongocr\nIndikasi:';
+    final result = medicationSuggestionsFromText(
+      raw,
+      nameFromField: 'Neurital',
+      quantityFromField: 1,
+      frequencyFromField: 1,
+      checkedMeal: 'Before Food',
+      finishChecked: true,
+      checkboxForm: true,
+    );
+
+    expect(result.name, 'Neurital');
+    expect(result.quantity, 1);
+    expect(result.visual, 'tablet');
+    expect(result.instruction, 'Before Food; Once Daily; To Finish');
+
+    final unchecked = medicationSuggestionsFromText(raw, checkboxForm: true);
+    expect(unchecked.instruction, isNull);
+    expect(unchecked.quantity, isNull);
+  });
+
+  test('only one marked box supplies a meal instruction', () {
+    final photo = img.Image(width: 900, height: 550);
+    img.fill(photo, color: img.ColorRgb8(230, 230, 230));
+    final ocr = RecognizedText(
+      text: '',
+      blocks: [
+        TextBlock(
+          text: '',
+          boundingBox: Rect.zero,
+          cornerPoints: [],
+          recognizedLanguages: [],
+          lines: [
+            _positionedLine('Nama Ubat', 100, 400),
+            _positionedLine('Indikasi', 450, 400),
+            _positionedLine('Sebelum Makan', 550, 200),
+            _positionedLine('Selepas Makan', 550, 250),
+            _positionedLine('Habiskan', 450, 335),
+          ],
+        ),
+      ],
+    );
+
+    void tick(int x, int y) {
+      final ink = img.ColorRgb8(35, 40, 140);
+      img.drawLine(
+        photo,
+        x1: x,
+        y1: y + 12,
+        x2: x + 5,
+        y2: y + 18,
+        color: ink,
+        thickness: 3,
+      );
+      img.drawLine(
+        photo,
+        x1: x + 5,
+        y1: y + 18,
+        x2: x + 10,
+        y2: y,
+        color: ink,
+        thickness: 3,
+      );
+    }
+
+    expect(medicationLabelRegions(ocr, photo).checkedMeal, isNull);
+    tick(522, 204);
+    tick(422, 339);
+    final selected = medicationLabelRegions(ocr, photo);
+    expect(selected.checkedMeal, 'Before Food');
+    expect(selected.finishChecked, isTrue);
+    tick(522, 254);
+    expect(medicationLabelRegions(ocr, photo).checkedMeal, isNull);
+  });
+
   test(
     'Malay syrup and explicit shake instructions can be copied together',
     () {
@@ -229,3 +352,13 @@ Controlled Medicine
     );
   });
 }
+
+TextLine _positionedLine(String text, double x, double y) => TextLine(
+  text: text,
+  elements: [],
+  boundingBox: Rect.fromLTWH(x, y, 84, 16),
+  recognizedLanguages: [],
+  cornerPoints: [],
+  confidence: null,
+  angle: null,
+);

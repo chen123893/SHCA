@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'push_notification_service.dart';
 
 enum MedicationStatus { pending, taken, snoozed, missed }
 
@@ -107,7 +109,7 @@ class MedicationSchedule {
   // Count the reminder times configured for this medicine.
   int get timesPerDay => dailyReminderMinutes.length;
 
-  // Use the saved quantity or read it from the dose text, defaulting to one.
+  // Use the entered quantity within the supported limits.
   int get effectiveQuantity =>
       quantity ?? medicationQuantityFromText(dose) ?? 1;
 
@@ -410,6 +412,9 @@ class MedicationRecord {
   final DateTime? snoozedUntil;
   final MedicationSchedule? scheduleSnapshot;
 
+  bool get isCompleted =>
+      status == MedicationStatus.taken || status == MedicationStatus.missed;
+
   // Identify this medicine's dose on its scheduled day and time.
   String get key => MedicationController.recordKey(
     medicationId,
@@ -530,11 +535,14 @@ List<MedicationRecord> deduplicateMedicationRecords(
   return unique.values.toList();
 }
 
-// Prefer the latest action, then the stronger status if times match.
+// Preserve a completed dose when a delayed snapshot contains an old snooze.
 MedicationRecord _preferMedicationRecord(
   MedicationRecord first,
   MedicationRecord second,
 ) {
+  if (first.isCompleted != second.isCompleted) {
+    return first.isCompleted ? first : second;
+  }
   final firstAction = first.actionAt?.millisecondsSinceEpoch ?? -1;
   final secondAction = second.actionAt?.millisecondsSinceEpoch ?? -1;
   if (firstAction != secondAction) {
@@ -843,7 +851,7 @@ class MedicationController extends ChangeNotifier {
         scheduleSnapshot: medication,
       ),
     );
-    final aligned = _alignSingleDailyOccurrence(record, medication, occurrence);
+    final aligned = alignRecordToOccurrence(record, medication, occurrence);
     return aligned.scheduleSnapshot == null
         ? aligned.copyWith(scheduleSnapshot: medication)
         : aligned;
@@ -859,7 +867,6 @@ class MedicationController extends ChangeNotifier {
       actionAt: DateTime.now(),
       clearSnooze: true,
     );
-    _replaceRecord(record);
     final repository = _repository;
     if (repository is FirestoreMedicationRepository) {
       final remaining = await repository.saveTakenRecordAndUpdateStock(
@@ -874,6 +881,8 @@ class MedicationController extends ChangeNotifier {
           );
         }
       }
+      _replaceRecord(record);
+      await _syncSavedReminder(record);
       notifyListeners();
     } else {
       await _saveAndNotify(record);
@@ -891,7 +900,6 @@ class MedicationController extends ChangeNotifier {
       actionAt: DateTime.now(),
       snoozedUntil: DateTime.now().add(duration),
     );
-    _replaceRecord(record);
     await _saveAndNotify(record);
   }
 
@@ -905,7 +913,6 @@ class MedicationController extends ChangeNotifier {
       actionAt: DateTime.now(),
       clearSnooze: true,
     );
-    _replaceRecord(record);
     await _saveAndNotify(record);
   }
 
@@ -984,7 +991,7 @@ class MedicationController extends ChangeNotifier {
         );
         if (existingIndex != -1) {
           final existing = _records[existingIndex];
-          final aligned = _alignSingleDailyOccurrence(
+          final aligned = alignRecordToOccurrence(
             existing,
             medication,
             occurrence,
@@ -1033,10 +1040,27 @@ class MedicationController extends ChangeNotifier {
     }
   }
 
-  // Save the changed dose, then notify listeners.
+  // Save the response before updating the local record and listeners.
   Future<void> _saveAndNotify(MedicationRecord record) async {
     await _repository?.saveRecord(_elderlyId, record);
+    _replaceRecord(record);
+    await _syncSavedReminder(record);
     notifyListeners();
+  }
+
+  // Apply the saved response to Android's alarms so it will not ring again.
+  Future<void> _syncSavedReminder(MedicationRecord record) async {
+    if (!Platform.isAndroid || _repository is! FirestoreMedicationRepository) {
+      return;
+    }
+    try {
+      await PushNotificationService.instance.applyMedicationRecord(
+        _elderlyId,
+        record,
+      );
+    } catch (error) {
+      debugPrint('Saved medicine response needs alarm reconciliation: $error');
+    }
   }
 
   // Read older medication history from local preferences.
@@ -1102,8 +1126,8 @@ class MedicationController extends ChangeNotifier {
   static DateTime dateOnly(DateTime date) =>
       DateTime(date.year, date.month, date.day);
 
-  // Align a single daily dose with its current time and keep any Taken response.
-  static MedicationRecord _alignSingleDailyOccurrence(
+  // Reset a stale single-dose response when its scheduled time has changed.
+  static MedicationRecord alignRecordToOccurrence(
     MedicationRecord record,
     MedicationSchedule medication,
     DateTime occurrence,

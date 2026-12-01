@@ -55,6 +55,7 @@ class _ElderlyProfileScreenState extends State<ElderlyProfileScreen> {
   bool _editing = false;
   bool _saving = false;
   bool _signingOut = false;
+  bool _creatingLinkCode = false;
   static const _smsChannel = MethodChannel('com.shca.shca/fall_sms');
   bool? _fallSmsEnabled;
   bool _changingFallSms = false;
@@ -146,7 +147,8 @@ class _ElderlyProfileScreenState extends State<ElderlyProfileScreen> {
         _emergencyController.text = profile.emergencyPhone;
         _dateOfBirth = DateTime.tryParse(profile.dateOfBirth);
         _gender = profile.gender.isEmpty ? 'Female' : profile.gender;
-        _pairingCode = (userData['pairingCode'] as String?) ?? '';
+        final pairingCode = userData['pairingCode'];
+        _pairingCode = pairingCode is String ? pairingCode.trim() : '';
         _registeredPhone = (userData['phone'] as String?) ?? '';
         _linkedCaregiverCount = caregivers.length;
       });
@@ -154,6 +156,41 @@ class _ElderlyProfileScreenState extends State<ElderlyProfileScreen> {
       if (mounted) setState(() => _error = error.toString());
     } finally {
       if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  // Recover a missing code for a saved elderly account.
+  Future<void> _createLinkCode() async {
+    if (_creatingLinkCode || _pairingCode.isNotEmpty) return;
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null || user.uid != _profile?.userId) {
+      _showMessage('Please sign in again to create your link code.');
+      return;
+    }
+
+    setState(() => _creatingLinkCode = true);
+    try {
+      final link = await _careLinkRepository.ensurePairingCode(user.uid);
+      if (!mounted || FirebaseAuth.instance.currentUser?.uid != user.uid) {
+        return;
+      }
+      setState(() => _pairingCode = link.code);
+      _showMessage('Your caregiver link code is ready.');
+    } on CareLinkException catch (error) {
+      _showMessage(error.message);
+    } on FirebaseException catch (error) {
+      debugPrint('Caregiver link code recovery failed (${error.code})');
+      _showMessage(switch (error.code) {
+        'unavailable' || 'deadline-exceeded' =>
+          'Check your internet connection and tap Create code again.',
+        'unauthenticated' => 'Please sign in again to create your link code.',
+        _ => 'The caregiver link code could not be created. Try again.',
+      });
+    } catch (error) {
+      debugPrint('Caregiver link code recovery failed (${error.runtimeType})');
+      _showMessage('The caregiver link code could not be created. Try again.');
+    } finally {
+      if (mounted) setState(() => _creatingLinkCode = false);
     }
   }
 
@@ -538,15 +575,20 @@ class _ElderlyProfileScreenState extends State<ElderlyProfileScreen> {
               ],
             ),
           ),
-          SelectableText(
-            _pairingCode.isEmpty ? 'Not ready' : _pairingCode,
-            style: const TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.w900,
-              letterSpacing: 1.3,
+          if (_pairingCode.isEmpty)
+            TextButton(
+              onPressed: _creatingLinkCode ? null : _createLinkCode,
+              child: Text(_creatingLinkCode ? 'Creating…' : 'Create code'),
+            )
+          else ...[
+            SelectableText(
+              _pairingCode,
+              style: const TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w900,
+                letterSpacing: 1.3,
+              ),
             ),
-          ),
-          if (_pairingCode.isNotEmpty)
             IconButton(
               tooltip: 'Copy caregiver link code',
               onPressed: () async {
@@ -555,6 +597,7 @@ class _ElderlyProfileScreenState extends State<ElderlyProfileScreen> {
               },
               icon: const Icon(Icons.copy_rounded),
             ),
+          ],
         ],
       ),
     );
