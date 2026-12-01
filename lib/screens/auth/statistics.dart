@@ -77,12 +77,16 @@ class _StatisticsScreenState extends State<StatisticsScreen> {
     }
     final history = _repository.load(id, _period, DateTime.now());
     _history = history;
-    _aiForecast = history.then(
+    final forecast = history.then(
       (value) => _forecastService.generate(
         elderlyId: id,
         statistics: value.statistics,
       ),
     );
+    // A failed request can finish before the history view mounts its builder.
+    // The builder still receives the result of the original future.
+    forecast.ignore();
+    _aiForecast = forecast;
   }
 
   Future<void> _refresh() async {
@@ -347,11 +351,14 @@ class _StatisticsScreenState extends State<StatisticsScreen> {
                         const SizedBox(height: 16),
                         GeminiForecastPanel(
                           forecast: _aiForecast,
+                          outlook: history.statistics.outlook,
                           onRetry: () => setState(() {
-                            _aiForecast = _forecastService.generate(
+                            final forecast = _forecastService.generate(
                               elderlyId: _elderlyId!,
                               statistics: history.statistics,
                             );
+                            forecast.ignore();
+                            _aiForecast = forecast;
                           }),
                         ),
                       ],
@@ -386,7 +393,6 @@ class StatisticsDashboard extends StatelessWidget {
     final dates = [
       for (final day in data.days) '${day.date.day}/${day.date.month}',
     ];
-    final outlook = data.outlook;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -537,40 +543,6 @@ class StatisticsDashboard extends StatelessWidget {
               ),
             ],
           ),
-        ),
-        const SizedBox(height: 16),
-        _card(
-          'Next 7 days · completion outlook',
-          outlook == null
-              ? const Text(
-                  'More history is needed: at least 7 completed days with dose records and 14 recorded doses. Try a longer date range.',
-                )
-              : Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Around ${outlook.percent.toStringAsFixed(0)}%',
-                      style: const TextStyle(
-                        fontSize: 28,
-                        fontWeight: FontWeight.w800,
-                        color: statisticsGreen,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      'If recording habits and schedules stay similar, recorded completion may remain near this historical rate. Based on ${outlook.recordDays} completed days.',
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      'Historical uncertainty: ${outlook.lower.toStringAsFixed(0)}–${outlook.upper.toStringAsFixed(0)}% (95% Wilson interval). This is not a guaranteed future range. Missing records and changes in routine can change the outcome.',
-                      style: const TextStyle(
-                        fontSize: 12,
-                        height: 1.5,
-                        color: statisticsMuted,
-                      ),
-                    ),
-                  ],
-                ),
         ),
         const SizedBox(height: 16),
         OutlinedButton.icon(
@@ -777,26 +749,36 @@ class GeminiForecastPanel extends StatelessWidget {
   const GeminiForecastPanel({
     super.key,
     required this.forecast,
+    required this.outlook,
     required this.onRetry,
   });
 
   final Future<AiStatisticsForecast>? forecast;
+  final CompletionOutlook? outlook;
   final VoidCallback onRetry;
 
   @override
-  Widget build(BuildContext context) => Container(
-    key: const Key('gemini-forecast-panel'),
-    decoration: BoxDecoration(
-      color: const Color(0xFFF5F1FF),
-      borderRadius: BorderRadius.circular(22),
-      border: Border.all(color: const Color(0xFFD9CCFF)),
-    ),
-    padding: const EdgeInsets.all(18),
-    child: FutureBuilder<AiStatisticsForecast>(
-      future: forecast,
-      builder: (context, snapshot) {
-        final value = snapshot.data;
-        return Column(
+  Widget build(BuildContext context) => FutureBuilder<AiStatisticsForecast>(
+    future: forecast,
+    builder: (context, snapshot) {
+      final loading = snapshot.connectionState == ConnectionState.waiting;
+      final value = snapshot.data;
+      if (!loading && value == null) {
+        return _GeminiUnavailable(
+          error: snapshot.error,
+          outlook: outlook,
+          onRetry: onRetry,
+        );
+      }
+      return Container(
+        key: const Key('gemini-forecast-panel'),
+        decoration: BoxDecoration(
+          color: const Color(0xFFF5F1FF),
+          borderRadius: BorderRadius.circular(22),
+          border: Border.all(color: const Color(0xFFD9CCFF)),
+        ),
+        padding: const EdgeInsets.all(18),
+        child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Row(
@@ -841,7 +823,7 @@ class GeminiForecastPanel extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 18),
-            if (snapshot.connectionState != ConnectionState.done)
+            if (loading)
               const Padding(
                 padding: EdgeInsets.symmetric(vertical: 22),
                 child: Column(
@@ -852,40 +834,74 @@ class GeminiForecastPanel extends StatelessWidget {
                   ],
                 ),
               )
-            else if (snapshot.hasError)
-              _GeminiUnavailable(error: snapshot.error, onRetry: onRetry)
-            else if (value != null)
-              _GeminiForecastBody(forecast: value),
+            else
+              _GeminiForecastBody(forecast: value!),
           ],
-        );
-      },
-    ),
+        ),
+      );
+    },
   );
 }
 
 class _GeminiUnavailable extends StatelessWidget {
-  const _GeminiUnavailable({required this.error, required this.onRetry});
+  const _GeminiUnavailable({
+    required this.error,
+    required this.outlook,
+    required this.onRetry,
+  });
 
   final Object? error;
+  final CompletionOutlook? outlook;
   final VoidCallback onRetry;
 
   @override
   Widget build(BuildContext context) {
-    final message = error is StatisticsForecastException
-        ? (error! as StatisticsForecastException).message
-        : 'The AI service could not create a forecast right now. The rule-based outlook is still available.';
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Text(message, style: const TextStyle(height: 1.45)),
-        const SizedBox(height: 12),
-        OutlinedButton.icon(
-          key: const Key('retry-gemini-forecast'),
-          onPressed: onRetry,
-          icon: const Icon(Icons.refresh_rounded),
-          label: const Text('Try AI Forecast again'),
-        ),
-      ],
+    final failure = error;
+    final estimate = outlook;
+    final message = failure is StatisticsForecastException
+        ? failure.message
+        : 'AI Forecast is unavailable right now.';
+    return _card(
+      estimate == null
+          ? 'Forecast unavailable'
+          : 'Next 7 days · completion outlook',
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(message, style: const TextStyle(height: 1.45)),
+          if (estimate != null) ...[
+            const SizedBox(height: 12),
+            Text(
+              'Around ${estimate.percent.toStringAsFixed(0)}%',
+              style: const TextStyle(
+                fontSize: 28,
+                fontWeight: FontWeight.w800,
+                color: statisticsGreen,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'This estimate uses ${estimate.recordDays} completed days of saved records. It assumes the medication schedule and recording habits stay similar.',
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'Historical uncertainty: ${estimate.lower.toStringAsFixed(0)}–${estimate.upper.toStringAsFixed(0)}% (95% Wilson interval). Missing records and changes in routine can affect next week’s completion.',
+              style: const TextStyle(
+                fontSize: 12,
+                height: 1.5,
+                color: statisticsMuted,
+              ),
+            ),
+          ],
+          const SizedBox(height: 12),
+          OutlinedButton.icon(
+            key: const Key('retry-gemini-forecast'),
+            onPressed: onRetry,
+            icon: const Icon(Icons.refresh_rounded),
+            label: const Text('Try AI Forecast again'),
+          ),
+        ],
+      ),
     );
   }
 }

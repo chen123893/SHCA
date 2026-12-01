@@ -1361,8 +1361,10 @@ class _MedicationFormSheetState extends State<_MedicationFormSheet> {
   Set<int> _selectedWeekdays = <int>{};
   int _intervalDays = 2;
   int _quantityPerDose = 1;
+  bool _quantityEdited = false;
   String _strengthUnit = 'mg';
   String _visual = 'tablet';
+  bool _visualEdited = false;
   String? _instructionSource;
   bool _sourceConfirmed = false;
   bool _photoPrivacyConfirmed = false;
@@ -1527,7 +1529,7 @@ class _MedicationFormSheetState extends State<_MedicationFormSheet> {
               ),
               const SizedBox(height: 5),
               const Text(
-                'SHCA reads English and Malay text on this device and suggests editable details. The scan is not saved as the medicine photo.',
+                'Keep the full label in focus, including handwritten boxes and ticks. Scan suggestions are editable. Add a medicine photo separately.',
                 style: TextStyle(color: Colors.black54, height: 1.35),
               ),
               const SizedBox(height: 16),
@@ -1551,37 +1553,38 @@ class _MedicationFormSheetState extends State<_MedicationFormSheet> {
   }
 
   Future<void> _scanPackage(ImageSource source) async {
-    final image = await _imagePicker.pickImage(
-      source: source,
-      maxWidth: 2000,
-      maxHeight: 2000,
-      imageQuality: 90,
-    );
-    if (image == null || !mounted) return;
-    setState(() {
-      _recognisedText = '';
-      _isScanning = true;
-    });
+    if (_isScanning) return;
+    setState(() => _isScanning = true);
     try {
-      final text = await _textRecognitionService.recognise(image);
+      final image = await _imagePicker.pickImage(
+        source: source,
+        maxWidth: 2800,
+        maxHeight: 2800,
+        imageQuality: 98,
+        requestFullMetadata: false,
+      );
+      if (image == null || !mounted) return;
+      final scan = await _textRecognitionService.recognise(image);
       if (!mounted) return;
-      final suggestions = medicationSuggestionsFromText(text);
+      final (text: text, suggestions: suggestions) = scan;
       setState(() {
         _recognisedText = text;
         _applySuggestionIfEmpty(_nameController, suggestions.name);
-        final suggestedDose = suggestions.dose;
         final suggestedQuantity = suggestions.quantity;
-        if (suggestedQuantity != null) {
+        if (suggestedQuantity != null && !_isEditing && !_quantityEdited) {
           _quantityPerDose = suggestedQuantity.clamp(1, 99);
         }
-        _setStrengthFromText(suggestedDose, onlyIfEmpty: true);
+        _setStrengthFromText(suggestions.dose, onlyIfEmpty: true);
         _applySuggestionIfEmpty(
           _instructionController,
           suggestions.instruction,
         );
         _applySuggestionIfEmpty(_categoryController, suggestions.category);
-        _visual = suggestions.visual;
-        _instructionSource ??= 'Medicine label';
+        if (!_isEditing && !_visualEdited) _visual = suggestions.visual;
+        if (text.isNotEmpty) {
+          _instructionSource ??= 'Medicine label';
+          _sourceConfirmed = false;
+        }
       });
       final message = text.isEmpty
           ? 'No clear text was found. You can still enter the details manually.'
@@ -2185,10 +2188,16 @@ class _MedicationFormSheetState extends State<_MedicationFormSheet> {
                               enabled: !_isSaving,
                               onDecrease: _quantityPerDose <= 1
                                   ? null
-                                  : () => setState(() => _quantityPerDose--),
+                                  : () => setState(() {
+                                      _quantityPerDose--;
+                                      _quantityEdited = true;
+                                    }),
                               onIncrease: _quantityPerDose >= 99
                                   ? null
-                                  : () => setState(() => _quantityPerDose++),
+                                  : () => setState(() {
+                                      _quantityPerDose++;
+                                      _quantityEdited = true;
+                                    }),
                             ),
                             const SizedBox(height: 12),
                             DropdownButtonFormField<String>(
@@ -2270,8 +2279,10 @@ class _MedicationFormSheetState extends State<_MedicationFormSheet> {
                                   child: Text('Vitamin'),
                                 ),
                               ],
-                              onChanged: (value) =>
-                                  setState(() => _visual = value!),
+                              onChanged: (value) => setState(() {
+                                _visual = value!;
+                                _visualEdited = true;
+                              }),
                             ),
                           ],
                         ),

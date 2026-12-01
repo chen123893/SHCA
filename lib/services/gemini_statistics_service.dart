@@ -109,7 +109,7 @@ class AiStatisticsService {
   }) async {
     if (statistics.doses < 5 || statistics.recordDays < 3) {
       throw const StatisticsForecastException(
-        'AI Forecast needs at least 3 recorded days and 5 dose records. The rule-based outlook remains available.',
+        'AI Forecast needs at least 3 recorded days and 5 dose records.',
       );
     }
     final token = await _tokenProvider();

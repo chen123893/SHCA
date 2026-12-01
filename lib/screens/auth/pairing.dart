@@ -125,9 +125,13 @@ class _PairingScreenState extends State<PairingScreen> {
     }
 
     setState(() => _isSubmitting = true);
+    var saveStep = 'profile';
     try {
       final user = FirebaseAuth.instance.currentUser;
-      if (user == null) throw StateError('Please sign in again.');
+      if (user == null) {
+        _showError('Please sign in again to finish this profile.');
+        return;
+      }
       final email = user.email?.trim() ?? '';
       final fullName = _elderlyNameController.text.trim();
       final emergencyPhone = _emergencyPhoneController.text.trim();
@@ -143,6 +147,9 @@ class _PairingScreenState extends State<PairingScreen> {
           medicalCondition: _medicalController.text.trim(),
         ),
       );
+      saveStep = 'link code';
+      final link = await _repository.ensurePairingCode(user.uid);
+      saveStep = 'account completion';
       await FirebaseFirestore.instance
           .collection('users')
           .doc(user.uid)
@@ -152,8 +159,6 @@ class _PairingScreenState extends State<PairingScreen> {
             'isProfileComplete': true,
             'profileCompletedAt': FieldValue.serverTimestamp(),
           });
-      final pairingCode = await _repository.ensurePairingCode(user.uid);
-
       if (!mounted) return;
       Navigator.pushReplacement<void, void>(
         context,
@@ -161,12 +166,30 @@ class _PairingScreenState extends State<PairingScreen> {
           builder: (_) => ElderlyLinkReadyScreen(
             fullName: fullName,
             email: email,
-            pairingCode: pairingCode,
+            pairingCode: link.code,
             emergencyPhone: emergencyPhone,
+            emailLinkAvailable: link.emailLinkAvailable,
           ),
         ),
       );
+    } on CareLinkException catch (error) {
+      _showError(error.message);
+    } on FirebaseException catch (error) {
+      debugPrint('Elderly setup failed at $saveStep (${error.code})');
+      _showError(switch (error.code) {
+        'unavailable' || 'deadline-exceeded' =>
+          'Check your internet connection and try saving again.',
+        'unauthenticated' => 'Please sign in again to finish this profile.',
+        'permission-denied' when saveStep == 'link code' =>
+          'The link code could not be saved for this account. Try again.',
+        'permission-denied' =>
+          'This account could not save the profile. Sign in again and retry.',
+        _ when saveStep == 'link code' =>
+          'The link code could not be created. Try again.',
+        _ => 'The elderly profile could not be saved. Please try again.',
+      });
     } catch (error) {
+      debugPrint('Elderly setup failed at $saveStep (${error.runtimeType})');
       _showError('The elderly profile could not be saved. Please try again.');
     } finally {
       if (mounted) setState(() => _isSubmitting = false);

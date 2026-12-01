@@ -7,7 +7,8 @@ class _FakeCareLinkRepository implements CareLinkRepository {
   int linkCalls = 0;
 
   @override
-  Future<String> ensurePairingCode(String elderlyId) async => 'ABC234';
+  Future<ElderlyLinkCode> ensurePairingCode(String elderlyId) async =>
+      (code: 'ABC234', emailLinkAvailable: true);
 
   @override
   Future<LinkedElderly> linkElderly({
@@ -88,6 +89,30 @@ void main() {
     expect(find.text('012-345 6789'), findsOneWidget);
     expect(find.textContaining('Only share the code'), findsOneWidget);
   });
+
+  testWidgets(
+    'completion guides caregivers to the code if email is unavailable',
+    (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: ElderlyLinkReadyScreen(
+            fullName: 'Sample user',
+            email: 'sample@example.test',
+            pairingCode: 'ABC234',
+            emergencyPhone: '0123456789',
+            emailLinkAvailable: false,
+          ),
+        ),
+      );
+
+      expect(find.text('ABC234'), findsOneWidget);
+      expect(
+        find.text('Share this private code with a trusted caregiver.'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('or your registered email'), findsNothing);
+    },
+  );
 
   testWidgets('caregiver sees emergency contact only after a successful link', (
     tester,

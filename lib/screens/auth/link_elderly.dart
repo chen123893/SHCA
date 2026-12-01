@@ -15,12 +15,14 @@ class ElderlyLinkReadyScreen extends StatelessWidget {
     required this.email,
     required this.pairingCode,
     required this.emergencyPhone,
+    this.emailLinkAvailable = true,
   });
 
   final String fullName;
   final String email;
   final String pairingCode;
   final String emergencyPhone;
+  final bool emailLinkAvailable;
 
   Future<void> _copyCode(BuildContext context) async {
     await Clipboard.setData(ClipboardData(text: pairingCode));
@@ -68,7 +70,9 @@ class ElderlyLinkReadyScreen extends StatelessWidget {
               ),
               const SizedBox(height: 8),
               Text(
-                'Share this private code or your registered email with a trusted caregiver.',
+                emailLinkAvailable
+                    ? 'Share this private code or your registered email with a trusted caregiver.'
+                    : 'Share this private code with a trusted caregiver.',
                 textAlign: TextAlign.center,
                 style: TextStyle(color: Colors.grey.shade700, height: 1.4),
               ),

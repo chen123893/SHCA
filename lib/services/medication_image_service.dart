@@ -1,11 +1,16 @@
 import 'dart:convert';
+import 'dart:io';
+import 'dart:ui' show Rect;
 
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
+import 'package:image/image.dart' as img;
 import 'package:image_picker/image_picker.dart';
+import 'package:shca/services/medication_label_photo.dart';
 import 'package:shca/services/medication_service.dart'
     show medicationQuantityFromText;
 
@@ -16,6 +21,7 @@ class MedicationImageException implements Exception {
 
   final String message;
 
+  // Use the saved message when showing this error.
   @override
   String toString() => message;
 }
@@ -40,8 +46,10 @@ class MedicationImageStorageService {
 
   final String baseUrl;
 
+  // Check whether the private image backend URL is available.
   bool get isConfigured => baseUrl.trim().isNotEmpty;
 
+  // Upload the selected medicine photo under the elderly account.
   Future<String> upload({
     required XFile image,
     required String elderlyId,
@@ -87,6 +95,7 @@ class MedicationImageStorageService {
     return imageKey;
   }
 
+  // Create an authenticated request for a private medicine photo.
   Future<MedicationImageRequest> authorisedDownload({
     required String imageKey,
     required String elderlyId,
@@ -107,6 +116,7 @@ class MedicationImageStorageService {
     );
   }
 
+  // Delete a medicine photo that is no longer needed.
   Future<void> delete({
     required String imageKey,
     required String elderlyId,
@@ -133,6 +143,7 @@ class MedicationImageStorageService {
     }
   }
 
+  // Build the backend URL for this request.
   Uri _endpoint() {
     if (!isConfigured) {
       throw const MedicationImageException(
@@ -143,6 +154,7 @@ class MedicationImageStorageService {
     return Uri.parse('$trimmed/v1/medication-images');
   }
 
+  // Get the Firebase token needed for private photo requests.
   Future<String> _idToken() async {
     final user = FirebaseAuth.instance.currentUser;
     if (user == null) {
@@ -159,6 +171,7 @@ class MedicationImageStorageService {
     return token;
   }
 
+  // Read the backend's message when a photo request fails.
   String _errorMessage(String body, int statusCode) {
     try {
       final decoded = jsonDecode(body);
@@ -173,6 +186,7 @@ class MedicationImageStorageService {
   }
 }
 
+// Choose a supported image MIME type for the upload.
 @visibleForTesting
 String medicationImageContentType({
   String? declaredType,
@@ -219,17 +233,139 @@ String medicationImageContentType({
 class MedicationTextRecognitionService {
   const MedicationTextRecognitionService();
 
-  Future<String> recognise(XFile image) async {
+  Future<MedicationPackageScan> recognise(XFile image) async {
     final recognizer = TextRecognizer(script: TextRecognitionScript.latin);
     try {
       final result = await recognizer.processImage(
         InputImage.fromFilePath(image.path),
       );
-      return result.text.trim();
+      final rawText = result.text.trim();
+      final basic = medicationSuggestionsFromText(rawText);
+      final photo = await compute(_decodeLabelPhoto, await image.readAsBytes());
+      if (photo == null) return (text: rawText, suggestions: basic);
+
+      final regions = medicationLabelRegions(result, photo);
+      if (regions.name == null && basic.name != null) {
+        return (text: rawText, suggestions: basic);
+      }
+
+      final directory = await Directory.systemTemp.createTemp('shca_label_');
+      try {
+        final file = File('${directory.path}/crop.png');
+        final crops = await compute(_prepareLabelCrops, (photo, regions));
+        final reads = <String, String>{};
+        for (final entry in crops.entries) {
+          await file.writeAsBytes(entry.value, flush: true);
+          try {
+            final read = await recognizer.processImage(
+              InputImage.fromFilePath(file.path),
+            );
+            reads[entry.key] = read.text.trim();
+          } on PlatformException {
+            // The original read and the remaining fields are still available.
+          }
+        }
+        return (
+          text: {
+            if (rawText.isNotEmpty) rawText,
+            if (reads['name']?.isNotEmpty == true) reads['name']!,
+            if (reads['enhanced']?.isNotEmpty == true && rawText.isEmpty)
+              reads['enhanced']!,
+          }.join('\n'),
+          suggestions: medicationSuggestionsFromText(
+            rawText.isEmpty ? reads['enhanced'] ?? '' : rawText,
+            nameFromField: reads['name'],
+            quantityFromField: _readBoxNumber(reads['quantity'], maxValue: 99),
+            frequencyFromField: _readBoxNumber(
+              reads['frequency'],
+              maxValue: 24,
+            ),
+            checkedMeal: regions.checkedMeal,
+            finishChecked: regions.finishChecked,
+            checkboxForm: regions.checkboxForm,
+            hasQuantityBox: regions.quantity != null,
+            hasFrequencyBox: regions.frequency != null,
+            fallbackName: reads['enhanced'] == null
+                ? null
+                : medicationSuggestionsFromText(reads['enhanced']!).name,
+          ),
+        );
+      } finally {
+        await directory.delete(recursive: true);
+      }
     } finally {
       await recognizer.close();
     }
   }
+}
+
+typedef MedicationPackageScan = ({
+  String text,
+  MedicationScanSuggestions suggestions,
+});
+
+img.Image? _decodeLabelPhoto(Uint8List bytes) {
+  try {
+    final photo = img.decodeImage(bytes);
+    return photo == null
+        ? null
+        : img.bakeOrientation(photo).convert(numChannels: 3);
+  } on img.ImageException {
+    return null;
+  }
+}
+
+Map<String, Uint8List> _prepareLabelCrops(
+  (img.Image, MedicationLabelRegions) source,
+) {
+  final (photo, regions) = source;
+  final crops = <String, Uint8List>{};
+  void add(
+    String field,
+    Rect? area, {
+    bool penOnly = false,
+    bool numberBox = false,
+  }) {
+    if (area == null) return;
+    final crop =
+        prepareMedicationLabelCrop(
+          photo,
+          area,
+          penOnly: penOnly,
+          numberBox: numberBox,
+        ) ??
+        (penOnly && field == 'name'
+            ? prepareMedicationLabelCrop(photo, area)
+            : null);
+    if (crop != null) crops[field] = img.encodePng(crop);
+  }
+
+  add('name', regions.name, penOnly: regions.checkboxForm);
+  add(
+    'quantity',
+    regions.quantity,
+    penOnly: regions.checkboxForm,
+    numberBox: true,
+  );
+  add(
+    'frequency',
+    regions.frequency,
+    penOnly: regions.checkboxForm,
+    numberBox: true,
+  );
+  if (regions.name == null) {
+    add(
+      'enhanced',
+      Rect.fromLTWH(0, 0, photo.width.toDouble(), photo.height.toDouble()),
+    );
+  }
+  return crops;
+}
+
+int? _readBoxNumber(String? text, {required int maxValue}) {
+  if (text == null || !RegExp(r'^[1-9]\d?$').hasMatch(text)) return null;
+  final value = int.parse(text);
+  return value <= maxValue ? value : null;
 }
 
 class MedicationScanSuggestions {
@@ -254,7 +390,18 @@ class MedicationScanSuggestions {
 
 /// Conservatively proposes editable fields from OCR text. It never saves or
 /// interprets the raw scan as a medical instruction.
-MedicationScanSuggestions medicationSuggestionsFromText(String rawText) {
+MedicationScanSuggestions medicationSuggestionsFromText(
+  String rawText, {
+  String? nameFromField,
+  String? fallbackName,
+  int? quantityFromField,
+  int? frequencyFromField,
+  String? checkedMeal,
+  bool finishChecked = false,
+  bool checkboxForm = false,
+  bool hasQuantityBox = false,
+  bool hasFrequencyBox = false,
+}) {
   final lines = rawText
       .split(RegExp(r'[\r\n]+'))
       .map((line) => line.replaceAll(RegExp(r'\s+'), ' ').trim())
@@ -262,14 +409,13 @@ MedicationScanSuggestions medicationSuggestionsFromText(String rawText) {
       .toList(growable: false);
   final searchable = lines.join(' ').toLowerCase();
   final reviewNotes = <String>{};
-  final correctedNames = <String>{};
   final dosePattern = RegExp(
     r'\b(\d+(?:[.,]\d+)?|satu|dua|tiga|empat|lima|enam|tujuh|lapan|sembilan|sepuluh)\s*(mg|mcg|µg|g|ml|iu|tablet(?:s)?|capsule(?:s)?|pill(?:s)?|biji|pil|kapsul)\b',
     caseSensitive: false,
   );
   String? strength, quantityText;
-  final quantities = <int>{};
-  for (final line in lines) {
+  final quantities = <int>{?quantityFromField};
+  for (final line in checkboxForm ? const <String>[] : lines) {
     for (final match in dosePattern.allMatches(line)) {
       // Never turn the denominator/end of a dose range into a whole dose.
       final prefix = line.substring(0, match.start);
@@ -300,18 +446,24 @@ MedicationScanSuggestions medicationSuggestionsFromText(String rawText) {
     );
   }
   final quantity = quantities.length == 1 ? quantities.single : null;
-  final dose = strength ?? (quantities.length == 1 ? quantityText : null);
+  final dose = strength ?? (quantity != null ? quantityText : null);
+  if ((hasQuantityBox || checkboxForm) && quantities.isEmpty) {
+    reviewNotes.add('Check the quantity per dose on the label.');
+  }
+  if ((hasFrequencyBox || checkboxForm) && frequencyFromField == null) {
+    reviewNotes.add('Check how often to take it on the label.');
+  }
 
   final administrativeText = RegExp(
     r'\b(?:clinic|klinik|hospital|pharmacy|farmasi|patient|pesakit|prescription|doctor|doktor|dosage|expiry|batch|address|alamat|telephone|telefon|phone|date|tarikh|nama|jalan|taman|floor|penang|commercial|square|sdn|bhd|indication|indikasi)\b',
     caseSensitive: false,
   );
   final instructionText = RegExp(
-    r'\b(?:take|before|after|food|meal|once|twice|times|daily|morning|night|makan|makanan|minum|sebelum|selepas|sesudah|lepas|bersama|semasa|kali|sehari|setiap|goncang|pagi|malam|biji|pil|kapsul)\b',
+    r'\b(?:take|before|after|food|meal|once|twice|times|daily|morning|night|makan|makanan|minum|sebelum|selepas|sesudah|lepas|bersama|semasa|kali|sehari|setiap|goncang|pagi|malam|bi[jil1]?[i1]|pil[lI]?|pills|kapsul|hourly|jam|habiskan|mengan?tuk|drowsiness)\b|\b(?:to\s+finish|bila\s+perlu|when\s+ne[cs]+essary|shake\s+well)\b',
     caseSensitive: false,
   );
   final genericLabelText = RegExp(
-    r'^(?:controlled\s+medicine|medicine|medication|ubat|name|nama|directions?|instructions?)$',
+    r'^(?:controlled\s+medicine|medicine|medication|ubat|name|nama|directions?|instructions?|(?:m[l1]|mg|mcg|iu)(?:\s*[/|]\s*(?:m[l1]|mg|mcg|iu))*)$',
     caseSensitive: false,
   );
   final warningText = RegExp(
@@ -326,12 +478,14 @@ MedicationScanSuggestions medicationSuggestionsFromText(String rawText) {
     r'\b(?:anti[\s-]*cholest(?:e)?rol|vitamin|paracetamol|metformin|amoxicillin|[a-z]+(?:formin|statin|sartan|pril|olol|cillin|cycline|mycin|azole|vir|gliptin|semide|dipine|coxib))\b',
     caseSensitive: false,
   );
+  final antiCholesterol = RegExp(r'^ANTI-CHOLEST(?:E)?ROL$');
 
+  // Remove label headings and prices from a possible medicine name.
   String cleanName(String value) {
     var cleaned = value
         .replaceFirst(
           RegExp(
-            r'^\s*(?:(?:medicine|medication|product|drug|ubat)(?:\s+(?:name|nama))?|(?:name|nama)\s+(?:medicine|medication|product|drug|ubat))\s*[:\-]?\s*',
+            r'^\s*(?:(?:medicine|medication|product|drug|ubat)(?:\s+(?:name|nama))?|(?:name|nama)\s+(?:medicine|medication|product|drug|ubat))\b\s*[:\-]?\s*',
             caseSensitive: false,
           ),
           '',
@@ -345,11 +499,8 @@ MedicationScanSuggestions medicationSuggestionsFromText(String rawText) {
         )
         // Malaysian clinic labels often have a separate price box marked RM
         // immediately after the handwritten medicine description.
-        .replaceFirst(
-          RegExp(r'\s+RM(?:\s*\d+(?:[.]\d{1,2})?)?\s*$', caseSensitive: false),
-          '',
-        )
-        .replaceAll(RegExp(r'^[\s:;,_|]+|[\s:;,_|]+$'), '')
+        .replaceFirst(RegExp(r'\s+RM\b.*$', caseSensitive: false), '')
+        .replaceAll(RegExp(r'^[\s:;,_|\[\]]+|[\s:;,_|\[\]]+$'), '')
         .replaceAll(RegExp(r'\s+'), ' ')
         .replaceAll(RegExp(r'\s*-\s*'), '-')
         .trim();
@@ -360,22 +511,20 @@ MedicationScanSuggestions medicationSuggestionsFromText(String rawText) {
     final candidate = cleaned
         .toUpperCase()
         .replaceAll(r'$', 'S')
-        .replaceAll(RegExp(r'[\s-]'), '');
+        .replaceAll(RegExp(r'[\s-]'), '')
+        .replaceAll(RegExp(r'^[^A-Z0-9]+|[^A-Z0-9]+$'), '');
     final handwritten = RegExp(
-      r'^AN[T7][I1L]CHOLE[S5][T7](E?)R[O0][L14]?$',
+      r'^AN[T7][I1L]CH[O0]LE[S5][T7](E?)R[O0][L14]?$',
     ).firstMatch(candidate);
     if (handwritten != null) {
-      final corrected = handwritten.group(1) == 'E'
+      cleaned = handwritten.group(1) == 'E'
           ? 'ANTI-CHOLESTEROL'
           : 'ANTI-CHOLESTROL';
-      if (RegExp(r'[01745$]').hasMatch(candidate)) {
-        correctedNames.add(corrected);
-      }
-      cleaned = corrected;
     }
     return cleaned;
   }
 
+  // Reject instruction lines and rank the remaining medicine-name candidates.
   int? nameScore(String original) {
     final line = cleanName(original);
     if (line.length < 3 || line.length > 60) return null;
@@ -399,12 +548,16 @@ MedicationScanSuggestions medicationSuggestionsFromText(String rawText) {
     return score;
   }
 
-  String? name;
-  var bestNameScore = -1;
+  final fieldName = nameFromField?.replaceAll(RegExp(r'\s+'), ' ').trim();
+  String? name = fieldName != null && nameScore(fieldName) != null
+      ? cleanName(fieldName)
+      : null;
+  var bestNameScore = name == null ? -1 : 1000;
   // Pharmacy labels commonly identify the correct field as "Nama Ubat".
   // Prefer its inline value or a nearby following OCR line before applying
   // the generic visual-text heuristic. Plain "Nama" is deliberately excluded
   // because that row normally contains the patient's name.
+  final nearbyLineLimit = checkboxForm ? 0 : 5;
   for (var index = 0; index < lines.length && name == null; index++) {
     final labelMatch = medicineNameLabel.firstMatch(lines[index]);
     if (labelMatch == null) continue;
@@ -413,7 +566,7 @@ MedicationScanSuggestions medicationSuggestionsFromText(String rawText) {
         labelMatch.group(1)!.trim(),
       for (
         var next = index + 1;
-        next < lines.length && next <= index + 5;
+        next < lines.length && next <= index + nearbyLineLimit;
         next++
       )
         lines[next],
@@ -428,19 +581,36 @@ MedicationScanSuggestions medicationSuggestionsFromText(String rawText) {
   }
   for (final line in lines) {
     final score = nameScore(line);
+    if (checkboxForm && !likelyMedicineText.hasMatch(cleanName(line))) continue;
     if (score == null || score <= bestNameScore) continue;
     bestNameScore = score;
     name = cleanName(line);
   }
+  for (var index = 0; index + 1 < lines.length; index++) {
+    if (bestNameScore >= 100 ||
+        !RegExp(
+          r'^an[t7][i1l](?:\s|-|$)',
+          caseSensitive: false,
+        ).hasMatch(lines[index])) {
+      continue;
+    }
+    final candidate = cleanName('${lines[index]} ${lines[index + 1]}');
+    if (antiCholesterol.hasMatch(candidate)) {
+      bestNameScore = 100;
+      name = candidate;
+    }
+  }
   // A weak mixed-case line could be a patient's name or clinic slogan.
   // Returning no suggestion is safer than silently saving the wrong drug.
   if (bestNameScore < 3) name = null;
+  name ??= fallbackName;
 
   final visual =
       RegExp(
             r'\b(?:syrup|sirap|suspension|suspensi|solution|larutan)\b',
           ).hasMatch(searchable) ||
-          searchable.contains(' ml')
+          (strength != null &&
+              RegExp(r'\bml\b', caseSensitive: false).hasMatch(strength))
       ? 'liquid'
       : RegExp(r'\b(?:capsules?|kapsul)\b').hasMatch(searchable)
       ? 'capsule'
@@ -453,10 +623,18 @@ MedicationScanSuggestions medicationSuggestionsFromText(String rawText) {
     lines.join('\n'),
     visual == 'liquid',
     reviewNotes,
+    checkedMeal: checkedMeal,
+    finishChecked: finishChecked,
+    frequencyFromField: frequencyFromField,
+    checkboxForm: checkboxForm,
+    printedMealOptions: checkboxForm || (hasQuantityBox && hasFrequencyBox),
   );
-  if (name != null && correctedNames.contains(name)) {
+  if (checkboxForm && name != null) {
+    reviewNotes.add('Confirm the spelling of the handwritten medicine name.');
+  }
+  if (name != null && antiCholesterol.hasMatch(name)) {
     reviewNotes.add(
-      'Check the handwritten medicine description against the label.',
+      'Check the handwritten description and confirm the exact medicine name.',
     );
   }
 
@@ -477,13 +655,20 @@ MedicationScanSuggestions medicationSuggestionsFromText(String rawText) {
   );
 }
 
+// Read English and Malay instructions, leaving uncertain choices for manual review.
 String? _medicationLabelInstructions(
   String text,
   bool liquid,
-  Set<String> notes,
-) {
-  final lower = text.toLowerCase();
+  Set<String> notes, {
+  required String? checkedMeal,
+  required bool finishChecked,
+  required int? frequencyFromField,
+  required bool checkboxForm,
+  required bool printedMealOptions,
+}) {
+  final lower = checkboxForm ? '' : text.toLowerCase();
   final meals = <String, String>{};
+  // Capitalise the recognised instruction for display.
   String title(String value) => value
       .split(RegExp(r'\s+'))
       .map(
@@ -492,6 +677,7 @@ String? _medicationLabelInstructions(
             : '${word[0].toUpperCase()}${word.substring(1)}',
       )
       .join(' ');
+  // Flag instructions containing words such as jangan instead of assuming their meaning.
   bool negated(int start) {
     final prefix = lower.substring(0, start).split('\n').last;
     if (!RegExp(r'\b(?:jangan|tidak|not|without)\b').hasMatch(prefix)) {
@@ -501,6 +687,7 @@ String? _medicationLabelInstructions(
     return true;
   }
 
+  // Collect matching meal instructions without using negated phrases.
   void meal(
     String kind,
     String pattern,
@@ -552,10 +739,10 @@ String? _medicationLabelInstructions(
     r'\b(?:sebelum\s*(?:/|atau)\s*(?:selepas|sesudah|lepas)|(?:selepas|sesudah|lepas)\s*(?:/|atau)\s*sebelum)\s+(?:makan|makanan)\b|\b(?:before\s*(?:/|or)\s*after|after\s*(?:/|or)\s*before)\s+(?:meals?|food|eating)\b',
   ).hasMatch(lower);
   final parts = <String>[];
-  if (alternatives || meals.length > 1) {
-    notes.add(
-      'Both meal-timing options were found. Choose before or after meals manually.',
-    );
+  if (checkedMeal != null) {
+    parts.add(checkedMeal);
+  } else if (printedMealOptions || alternatives || meals.length > 1) {
+    notes.add('The meal-timing selection was unclear. Check the label.');
   } else if (meals.isNotEmpty) {
     parts.add(meals.values.single);
   }
@@ -570,7 +757,7 @@ String? _medicationLabelInstructions(
     'tiga': 3,
     'empat': 4,
   };
-  final frequencies = <int>{};
+  final frequencies = <int>{?frequencyFromField};
   for (final match in RegExp(
     r'\b(?:once\s+daily|sekali\s+sehari)\b',
   ).allMatches(lower)) {
@@ -626,9 +813,11 @@ String? _medicationLabelInstructions(
       ).hasMatch(lower)) {
     parts.add('Shake Before Use');
   }
+  if (finishChecked) parts.add('To Finish');
   return parts.isEmpty ? null : parts.toSet().join('; ');
 }
 
+// Check whether an amount is part of a range or alternative dose.
 bool _ambiguousLabelAmountPrefix(String prefix) =>
     RegExp(
       r'(?:\d+(?:[.,]\d+)?|satu|dua|tiga|empat|lima|enam|tujuh|lapan|sembilan|sepuluh)\s*(?:/|[-–—]|to|hingga|atau|or)\s*$',
